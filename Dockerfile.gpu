@@ -1,0 +1,52 @@
+# syntax=docker/dockerfile:1
+
+# CUDA-enabled companion image built on the official PyTorch runtime image.
+# Pull the base image first (Docker Desktop: Images -> Pull, or docker pull):
+#   pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+# Then build with:
+#   docker build --pull=false -f Dockerfile.gpu -t kronos-gpu:local .
+# Run with the NVIDIA runtime exposed to Docker:
+#   docker run --rm --gpus all ... kronos-gpu:local ...
+
+FROM pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+
+LABEL org.opencontainers.image.title="Kronos GPU" \
+      org.opencontainers.image.description="CUDA-enabled Kronos inference, stock forecast, and test image" \
+      org.opencontainers.image.source="https://github.com/rw-cmd/Kronos" \
+      org.opencontainers.image.revision="67b630e67f6a18c9e9be918d9b4337c960db1e9a"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DEFAULT_TIMEOUT=120 \
+    PIP_RETRIES=10 \
+    HF_HOME=/home/kronos/.cache/huggingface \
+    HF_HUB_DISABLE_TELEMETRY=1
+
+WORKDIR /app
+
+# The official base already contains Python 3.11, PyTorch 2.6.0+cu124 and the
+# CUDA 12.4 runtime (including cuDNN). Only the remaining small Python
+# dependencies are installed here; requirements.txt's torch>=2.0.0 is satisfied.
+COPY requirements.txt ./
+COPY docker/constraints.txt docker/constraints.txt
+RUN python -m pip install --no-cache-dir --only-binary=:all: \
+        -c docker/constraints.txt -r requirements.txt "pytest==8.3.5"
+
+COPY docker/requirements-forecast.txt docker/requirements-forecast.txt
+RUN python -m pip install --no-cache-dir --only-binary=:all: \
+        -c docker/constraints.txt -r docker/requirements-forecast.txt
+
+RUN useradd --create-home --uid 10001 --shell /bin/bash kronos \
+    && chown kronos:kronos /app \
+    && install -d -o kronos -g kronos -m 0755 \
+        /home/kronos/.cache \
+        /home/kronos/.cache/huggingface \
+        /home/kronos/.cache/matplotlib
+COPY --chown=kronos:kronos . .
+USER kronos
+
+# The CPU regression tests remain CPU-based for stable reference values; the
+# CUDA test runs only when a GPU is exposed and CUDA PyTorch is available.
+CMD ["python", "-m", "pytest", "-q", "tests"]

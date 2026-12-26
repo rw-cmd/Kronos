@@ -3,7 +3,14 @@ from datetime import datetime, timezone
 import pandas as pd
 import pytest
 
-from scripts.forecast_stock import make_context, next_trading_days, parse_chart_payload
+from scripts.forecast_stock import (
+    MODEL_SPECS,
+    make_context,
+    next_trading_days,
+    parse_args,
+    parse_chart_payload,
+    resolve_device,
+)
 
 
 def _payload(market_state: str = "CLOSED") -> dict:
@@ -103,3 +110,28 @@ def test_make_context_validates_lookback_and_values():
     context = make_context(df, lookback=2)
     assert len(context) == 2
     assert context["date"].is_monotonic_increasing
+
+
+def test_model_and_device_are_selectable():
+    small_args = parse_args(["--symbol", "META"])
+    assert small_args.model == "small"
+    assert small_args.device == "auto"
+    assert small_args.model_id == "NeoQuasar/Kronos-small"
+
+    base_args = parse_args(["--symbol", "META", "--model", "base", "--device", "cuda"])
+    assert base_args.model == "base"
+    assert base_args.model_id == "NeoQuasar/Kronos-base"
+    assert base_args.model_params == "102.3M"
+    assert base_args.model_revision == MODEL_SPECS["base"]["revision"]
+    assert base_args.tokenizer_id == "NeoQuasar/Kronos-Tokenizer-base"
+    assert base_args.device == "cuda"
+
+
+def test_resolve_device_cpu_and_explicit_cuda_failure(monkeypatch):
+    import scripts.forecast_stock as forecast_stock
+
+    assert resolve_device("cpu") == "cpu"
+    monkeypatch.setattr(forecast_stock.torch.cuda, "is_available", lambda: False)
+    assert resolve_device("auto") == "cpu"
+    with pytest.raises(RuntimeError, match="CUDA was requested"):
+        resolve_device("cuda")
