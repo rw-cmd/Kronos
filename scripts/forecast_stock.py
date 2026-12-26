@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Forecast a US stock from daily OHLCV bars with Kronos, on CPU.
+"""Forecast a US stock from daily OHLCV bars with Kronos, on CPU or CUDA GPU.
 
-The script is designed to run inside the repository's CPU Docker image:
+The script runs inside the repository's CPU or GPU Docker image:
 
     python scripts/forecast_stock.py --symbol META --horizon 5
+    python scripts/forecast_stock.py --symbol META --model base --device cuda
 
 It downloads unadjusted daily bars from Yahoo Finance's public chart endpoint,
 feeds the last ``--lookback`` bars to Kronos, and samples several future paths.
@@ -52,8 +53,21 @@ MAX_CONTEXT = 512
 TOKENIZER_ID = "NeoQuasar/Kronos-Tokenizer-base"
 # Same revisions that the repository's CPU regression tests use.
 TOKENIZER_REVISION = "0e0117387f39004a9016484a186a908917e22426"
-MODEL_ID = "NeoQuasar/Kronos-small"
-MODEL_REVISION = "901c26c1332695a2a8f243eb2f37243a37bea320"
+MODEL_SPECS = {
+    "small": {
+        "name": "Kronos-small",
+        "id": "NeoQuasar/Kronos-small",
+        "revision": "901c26c1332695a2a8f243eb2f37243a37bea320",
+        "params": "24.7M",
+    },
+    "base": {
+        "name": "Kronos-base",
+        "id": "NeoQuasar/Kronos-base",
+        "revision": "2b554741eca47781b64468546e77fef3e85130e6",
+        "params": "102.3M",
+    },
+}
+DEFAULT_MODEL = "small"
 
 YAHOO_HOSTS = (
     "https://query1.finance.yahoo.com",
@@ -91,6 +105,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help=f"Number of historical daily bars fed to Kronos; <= {MAX_CONTEXT} (default: 400)",
     )
     parser.add_argument(
+        "--model",
+        choices=tuple(MODEL_SPECS),
+        default=DEFAULT_MODEL,
+        help="Kronos model size: small (24.7M, default) or base (102.3M)",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Inference device: auto prefers CUDA when available (default: auto)",
+    )
+    parser.add_argument(
         "--paths",
         type=positive_int,
         default=20,
@@ -112,19 +138,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Output directory (default: <repo>/outputs/<symbol>)",
     )
-    parser.add_argument("--model-id", default=MODEL_ID, help=argparse.SUPPRESS)
-    parser.add_argument("--model-revision", default=MODEL_REVISION, help=argparse.SUPPRESS)
-    parser.add_argument("--tokenizer-id", default=TOKENIZER_ID, help=argparse.SUPPRESS)
-    parser.add_argument(
-        "--tokenizer-revision", default=TOKENIZER_REVISION, help=argparse.SUPPRESS
-    )
     args = parser.parse_args(argv)
 
     args.symbol = args.symbol.strip().upper()
     if not args.symbol:
         parser.error("--symbol must not be empty")
     if args.lookback > MAX_CONTEXT:
-        parser.error(f"--lookback must be <= {MAX_CONTEXT} for the Kronos-small context window")
+        parser.error(f"--lookback must be <= {MAX_CONTEXT} for the Kronos small/base context")
     if args.paths > 200:
         parser.error("--paths must be <= 200")
     if not math.isfinite(args.temperature) or args.temperature <= 0:
@@ -135,6 +155,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--top-k must be >= 0")
     if args.seed < 0:
         parser.error("--seed must be >= 0")
+    spec = MODEL_SPECS[args.model]
+    args.model_id = spec["id"]
+    args.model_name = spec["name"]
+    args.model_revision = spec["revision"]
+    args.model_params = spec["params"]
+    args.tokenizer_id = TOKENIZER_ID
+    args.tokenizer_revision = TOKENIZER_REVISION
     return args
 
 
@@ -287,9 +314,45 @@ def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
-def load_predictor(args: argparse.Namespace) -> KronosPredictor:
+def resolve_device(requested: str) -> str:
+    """Resolve auto/cpu/cuda to an actual torch device string."""
+    if requested == "cpu":
+        return "cpu"
+    cuda_available = torch.cuda.is_available()
+    if requested == "cuda":
+        if not cuda_available:
+            raise RuntimeError(
+                "CUDA was requested but is unavailable. Use the GPU image "
+                "(Dockerfile.gpu) with 'docker run --gpus all', or omit "
+                "--device/use --device cpu."
+            )
+        return "cuda:0"
+    return "cuda:0" if cuda_available else "cpu"
+
+
+def runtime_info(device: str) -> dict[str, Any]:
+    """Record the PyTorch/GPU environment that actually performs inference."""
+    info: dict[str, Any] = {
+        "device": device,
+        "torch_version": torch.__version__,
+        "torch_cuda_version": torch.version.cuda,
+        "cuda_available": torch.cuda.is_available(),
+        "cpu_threads": torch.get_num_threads(),
+    }
+    if device.startswith("cuda"):
+        index = torch.device(device).index or 0
+        info["gpu_name"] = torch.cuda.get_device_name(index)
+        info["gpu_total_memory_mib"] = round(
+            torch.cuda.get_device_properties(index).total_memory / (1024**2), 1
+        )
+    return info
+
+
+def load_predictor(args: argparse.Namespace, device: str) -> KronosPredictor:
     print(f"Loading tokenizer {args.tokenizer_id} (revision {args.tokenizer_revision[:12]})...")
     tokenizer = KronosTokenizer.from_pretrained(
         args.tokenizer_id, revision=args.tokenizer_revision
@@ -298,7 +361,12 @@ def load_predictor(args: argparse.Namespace) -> KronosPredictor:
     model = Kronos.from_pretrained(args.model_id, revision=args.model_revision)
     tokenizer.eval()
     model.eval()
-    return KronosPredictor(model, tokenizer, device="cpu", max_context=MAX_CONTEXT)
+    predictor = KronosPredictor(model, tokenizer, device=device, max_context=MAX_CONTEXT)
+    if device.startswith("cuda"):
+        print(f"Using {torch.cuda.get_device_name(0)} with CUDA {torch.version.cuda}...")
+    else:
+        print(f"Using CPU with PyTorch {torch.__version__} (threads={torch.get_num_threads()})...")
+    return predictor
 
 
 def sample_paths(
@@ -373,6 +441,7 @@ def plot_forecast(
     forecast: pd.DataFrame,
     path: Path,
     symbol: str,
+    model_name: str,
     horizon: int,
     paths: int,
 ) -> None:
@@ -418,7 +487,7 @@ def plot_forecast(
         color="#333333",
     )
     ax.set_title(
-        f"{symbol} daily close: Kronos-small forecast for the next {horizon} trading days",
+        f"{symbol} daily close: {model_name} forecast for the next {horizon} trading days",
         fontsize=13,
         fontweight="bold",
         loc="left",
@@ -439,6 +508,7 @@ def write_summary(
     path: Path,
     forecast: pd.DataFrame,
     args: argparse.Namespace,
+    runtime: dict[str, Any],
     meta: dict[str, Any],
     context: pd.DataFrame,
     total_rows: int,
@@ -481,13 +551,16 @@ def write_summary(
         "exchange_calendar": "XNYS",
         "model": {
             "id": args.model_id,
+            "size": args.model,
+            "params": args.model_params,
             "revision": args.model_revision,
             "tokenizer_id": args.tokenizer_id,
             "tokenizer_revision": args.tokenizer_revision,
             "max_context": MAX_CONTEXT,
-            "device": "cpu",
+            "device": runtime["device"],
             "dtype": "float32 model, float64 analysis",
         },
+        "runtime": runtime,
         "sampling": {
             "paths": args.paths,
             "seed": args.seed,
@@ -525,14 +598,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     context = make_context(history, args.lookback)
     future_dates = next_trading_days(context["date"].iloc[-1], args.horizon)
 
-    print(f"Loading Kronos tokenizer and model on CPU (threads={torch.get_num_threads()})...")
-    predictor = load_predictor(args)
+    device = resolve_device(args.device)
+    if device.startswith("cuda"):
+        torch.cuda.reset_peak_memory_stats()
+    runtime = runtime_info(device)
+    print(f"Loading {args.model_name} ({args.model_params} params) on {device}...")
+    predictor = load_predictor(args, device)
     print(
         f"Sampling {args.paths} paths for {args.horizon} trading days after "
         f"{context['date'].iloc[-1].date()} (seed={args.seed})..."
     )
     scenarios = sample_paths(predictor, context, future_dates, args)
     forecast, scenario_frame = build_outputs(scenarios, future_dates, args, context, meta)
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+        runtime["gpu_peak_memory_allocated_mib"] = round(
+            torch.cuda.max_memory_allocated() / (1024**2), 1
+        )
 
     forecast_path = output_dir / "forecast.csv"
     scenarios_path = output_dir / "scenarios.csv"
@@ -544,12 +626,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     scenario_frame.to_csv(scenarios_path, index=False, date_format="%Y-%m-%d")
     history_used = context.copy()
     history_used.to_csv(history_path, index=False, date_format="%Y-%m-%d")
-    plot_forecast(context, forecast, chart_path, args.symbol, args.horizon, args.paths)
+    plot_forecast(
+        context, forecast, chart_path, args.symbol, args.model_name, args.horizon, args.paths
+    )
     elapsed = time.perf_counter() - started
     write_summary(
         summary_path,
         forecast,
         args,
+        runtime,
         meta,
         context,
         len(history),
@@ -559,7 +644,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     last_date = context["date"].iloc[-1]
     last_close = float(context["close"].iloc[-1])
     print()
-    print(f"Kronos-small forecast for {args.symbol} (last completed bar: {last_date.date()})")
+    print(f"{args.model_name} forecast for {args.symbol} (last completed bar: {last_date.date()})")
+    print(f"Device: {device}; runtime: {runtime.get('gpu_name', runtime['torch_version'])}")
     print(f"Last actual close: {last_close:.2f} {meta.get('currency', 'USD')}")
     print(
         f"{'Date':<12} {'Close mean':>11} {'P10':>9} {'P50':>9} {'P90':>9} {'Change vs last':>15}"
